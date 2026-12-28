@@ -246,4 +246,159 @@ RSpec.describe Rouge::Lexers::Carve do
     lexer.lex(">\n").to_a
     expect(lexer.continue_lex("+\n# H\n").map { |token, _| token.qualname }).not_to include 'Operator'
   end
+
+  it 'ends a term at an unindented line (C2-B-069, C2-B-234)' do
+    expect(headings(":: t\ntext\n")).to eq ['t']
+    expect(headings(":: t\n# H\n")).to eq %w[t H]
+    expect(scoped(":: t\n- a\n\n> b\n", 'Punctuation')).to eq %w[:: - >]
+    expect(scoped(":: t\n1. a\n", 'Literal.Number.Integer')).to eq ['1.']
+    expect(headings(":: t\n  - a\n  : b\n").join).to eq 't  - a  : b'
+    expect(scoped(":: *t\n  a*\n", 'Generic.Strong')).to eq ['t', '  a']
+    expect(scoped("- :: t\n    - a\n", 'Punctuation')).to eq %w[- :: -]
+  end
+
+  it 'reads the description below a wrapped term, blank lines and comments' do
+    [
+      ":: t\n  a\n: d\n", ":: t\n  a\n\n\n: d\n", ":: t\n%% c\n: d\n", ":: t\n\n%% c\n: d\n", "- :: t\n    a\n  : d\n",
+      "> :: t\n>\n> : d\n"
+    ].each do |source|
+      expect(scoped(source, 'Punctuation')).to include(':'), source
+    end
+    [":: t\na\n: d\n", ":: t\n%%%\na\n%%%\n: d\n", ":: t\n  : d\n"].each do |source|
+      expect(scoped(source, 'Punctuation')).not_to include(':'), source
+    end
+  end
+
+  it 'reads the next term below a description' do
+    [":: t\n: a\n:: b\n", ":: t\n: a\n  c\n:: b\n", ":: t\n: - a\n:: b\n", "- :: t\n  : a\n  :: b\n"].each do |source|
+      expect(headings(source)).to eq(%w[t b]), source
+    end
+    [":: t\n: a\n  :: b\n", "- :: t\n  : a\n:: b\n", ":: t\n: a\n\npara\n:: b\n"].each do |source|
+      expect(headings(source)).to eq(['t']), source
+    end
+  end
+
+  it 'keeps the code that a plus line attaches in the fence of an item (C2-B-240 to C2-B-253)' do
+    code = ->(source) { scoped(source, 'Literal.String.Backtick').join }
+    expect(code.call("- ```\n  a\n+\nb\n\n# c\n  ```\n\n# H\n")).to eq "\n  a\n+\nb\n\n# c\n"
+    expect(code.call("- ```\n  a\n+\nb\n+\n\nc\n```\n")).to eq "\n  a\n+\nb\n+\n\nc\n"
+    expect(code.call("1. ```\n+\nb\n   ```\n")).to eq "\n+\nb\n"
+    expect(code.call("- - x\n\n    ```\n    a\n+\n%% c\nb\n    ```\n")).to eq "\n    a\n+\n%% c\nb\n"
+    expect(headings("- %%%\n  a\n+\n# b\n  %%%\n# H\n")).to eq ['H']
+    lexer = described_class.new
+    tokens = lexer.lex("- ```\n  a\n").to_a + lexer.continue_lex("+\n# b\n").to_a + lexer.continue_lex("# c\n  ```\n# H\n").to_a
+    expect(tokens.select { |token, _| token.qualname == 'Generic.Heading' }.map(&:last)).to eq ['H']
+  end
+
+  it 'ends the fence of an item at any other plus line' do
+    ["- ```\n  a\n+\n  b\n", "- ```\n  a\n+ y\n", "- ```\n  a\n\n+\nb\n", "- ```\n  a\n+\n\nb\n",
+     "- ::: x\n  ```\n  a\n+\nb\n", ":: t\n: ```\n  a\n+\nb\n"].each do |source|
+      expect(scoped(source, 'Literal.String.Backtick').join).not_to include('+'), source
+    end
+  end
+
+  it 'reads inline markup over the lines of a quoted block' do
+    strong = ->(source) { scoped(source, 'Generic.Strong').join }
+    {
+      "> a *b\n> c* d\n" => 'b c', "> > a *b\n> > c* d\n" => 'b c', "- > a *b\n  > c* d\n" => 'b c',
+      "> - a *b\n>   c* d\n" => 'b   c', "> :: t\n> : a *b\n>   c*\n" => 'b   c', "> # a *b\n>   c*\n" => 'b   c',
+      "> | a |\n> ^ *b\n>   c*\n" => 'b   c', "> a *b\n> - c*\n" => 'b - c', "> ::: note\n> *b\n> c*\n> :::\n" => 'b c'
+    }.each { |source, text| expect(strong.call(source)).to eq(text), source }
+    expect(lex("> a\n>  > b\n").map(&:first).count('Punctuation')).to eq 2
+    ["> a *b\n>\n> c*\n", "> - a *b\n> - c*\n", "> a *b\n> | c* |\n", "> # a *b\n> c*\n", "> :: t\n> : a *b\n> :: c*\n"].each do |source|
+      expect(strong.call(source)).to be_empty, source
+    end
+  end
+
+  it 'reads a code span over quoted lines and an unclosed one as text' do
+    code = ->(source) { scoped(source, 'Literal.String.Backtick').join }
+    expect(code.call("> a `b\n> c` d\n")).to eq "b\n c"
+    expect(lex("> a `b\n> c` d\n")).to eq [
+      %w[Punctuation >], ['Generic.Emph', ' a '], %w[Punctuation `], ['Literal.String.Backtick', "b\n"],
+      %w[Punctuation >], ['Literal.String.Backtick', ' c'], %w[Punctuation `], ['Generic.Emph', ' d'], ['Text', "\n"]
+    ]
+    expect(code.call("> a `b\n> c\n")).to be_empty
+    expect(code.call("> a `b\nc` d\n")).to eq 'b'
+  end
+
+  it 'opens no heading or list inside a quoted paragraph' do
+    expect(headings("> a\n> # b\n> - c\n>\n> # d\n")).to eq ['d']
+    expect(scoped("> a\n> - b\n> - c\n", 'Punctuation')).to eq %w[> > >]
+    expect(scoped("> - a\n>   - b\n", 'Punctuation')).to eq %w[> - > -]
+    expect(scoped("> ![a](b)\n> c\n> ^ d\n", 'Generic.Subheading')).to be_empty
+    expect(scoped("> a\n> b\n^ d\n", 'Generic.Subheading')).to eq ['d']
+  end
+
+  it 'continues a row of an item right of its marker only' do
+    ["- | a |\n + b |\n", "1. | a |\n  + b |\n", "> - | a |\n>  + b |\n", "- a\n+\n| a |\n+ b |\n", ":: t\n: | a |\n + b |\n"].each do |source|
+      expect(scoped(source, 'Operator')).to include('+'), source
+      expect(scoped(source, 'Punctuation').count('|')).to eq(3), source
+    end
+    ["- | a |\n+ b |\n", "1. | a |\n+ b |\n", "> - | a |\n> + b |\n", ":: t\n: | a |\n+ b |\n", "- - | a |\n  + b |\n"].each do |source|
+      expect(scoped(source, 'Operator')).to be_empty, source
+      expect(scoped(source, 'Punctuation').count('|')).to eq(2), source
+    end
+    expect(headings("- | a |\n+ b |\n# c\n")).to be_empty
+  end
+
+  it 'ends a fence left of the content column of its item at a plus line (C2-B-256)' do
+    ["- a\n\n ```\n+\n# N\n", "1. a\n\n  ```\n x\n+\n# N\n", "-   a\n\n  ```\n+\n# N\n", "- - a\n\n   ```\n+\n# N\n",
+     "- - a\n\n ```\n+\n# N\n"].each do |source|
+      expect(headings(source)).to eq(['N']), source
+    end
+    ["- a\n\n  ```\n+\n# N\n", "1. a\n\n   ```\n+\n# N\n", "-{.x} a\n\n  ```\n+\n# N\n", "- [x] a\n\n  ```\n+\n# N\n"].each do |source|
+      expect(headings(source)).to be_empty, source
+    end
+  end
+
+  it 'lets no code span cross a comment-only line (C2-B-138)' do
+    ["a `b\n%% c\nd`\n", "> a `b\n> %% c\n> d`\n", "- a `b\n  %% c\n  d`\n", "> a `b\n> %% c\nd`\n"].each do |source|
+      expect(scoped(source, 'Literal.String.Backtick')).to be_empty, source
+      expect(scoped(source, 'Comment')).to eq([' c']), source
+    end
+    expect(scoped("> a `b\n> c` `d\n> %% e\n> `f`\n", 'Literal.String.Backtick').join).to eq "b\n cf"
+  end
+
+  it 'reads a code span on below a quote only where its paragraph goes on' do
+    ["> a `b\n> c\n| t |\n", "> a `b\n> c\nd\n", "> a `b\nc\n%% x\nd`\n", "> a `b\n> c\n> ::: x\n> d`\n> :::\n", "> a `b\n\nc`\n"].each do |source|
+      expect(scoped(source, 'Literal.String.Backtick').join).not_to include('b'), source
+    end
+  end
+
+  it 'finds the caption of a quoted image below comments' do
+    expect(scoped("> ![a](b)\n> %% c\n> ^ cap\n", 'Generic.Subheading')).to eq ['cap']
+    expect(scoped("> ![a](b)\n> %% c\n> d\n> ^ e\n", 'Generic.Subheading')).to be_empty
+  end
+
+  it 'ends a definition list at three blank lines and at a region line' do
+    [":: t\n\n\n\n: d\n", ":: t\n\n\n%% c\n\n: d\n", ":: t\n%% #region r\n: d\n",
+     "> :: t\n> a\n> : d\n"].each do |source|
+      expect(scoped(source, 'Punctuation')).not_to include(':'), source
+    end
+    expect(scoped(":: t\n: *a\n::\tb*\n", 'Generic.Strong').join).to eq "a::\tb"
+  end
+
+  it 'counts the tab stops of a quoted heading from the start of the line' do
+    expect(headings(">   # a\n> \tb\n")).to eq ['a']
+    expect(headings(">   # a\n>    b\n").join).not_to eq 'a'
+    expect(headings("> # a\n> \tb\n").join).not_to eq 'a'
+  end
+
+  it 'reads the next description below the last one' do
+    expect(scoped(":: t\n: a\n\n: b\n%% x\n: c\n\n%% y\n: d\n", 'Punctuation').count(':')).to eq 4
+    expect(scoped(":: t\n: a\n\n\n\n: b\n", 'Punctuation').count(':')).to eq 1
+    expect(scoped(":kbd[a `` `b]\n%% c\nd`` e\n", 'Name.Function')).not_to be_empty
+  end
+
+  it 'lexes many descriptions of one term in linear time' do
+    cost = lambda do |source|
+      start = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
+      lex(source)
+      Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) - start
+    end
+    [": d\n", "%% x\n: d\n", "# h\n: d\n"].each do |unit|
+      small, large = [500, 4000].map { |count| cost.call(":: t\n#{unit * count}") }
+      expect(large).to be < 24 * small, unit
+    end
+  end
 end

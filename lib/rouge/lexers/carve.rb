@@ -735,6 +735,11 @@ module Rouge
         # END OF LINE escapes nothing - it is a hard break, and needs its own
         # rule because the general form requires a following character.
         rule %r/\\(?=\n|$)/, Str::Escape
+        # An escaped hyphen leaves a single dash before the sign, as in x\--+-y.
+        rule %r/(\\-)(-\+-)(?![+-])/ do |m|
+          token Str::Escape, m[1]
+          plain m[2]
+        end
         rule %r/\\[!-\/:-@\[-`{-~]/, Str::Escape
 
         # A trailing comment runs to end of line, from the start of the content or
@@ -1594,7 +1599,7 @@ module Rouge
 
       # An empty `body-rows` keeps the rows of the foot out of the head (C2-B-187).
       def reserved_foot?(table)
-        return false unless table[:bodies]&.first == '' && table[:bodies][1].to_s.empty? && table[:bodies][2].nil?
+        return false unless table[:bodies]&.first == '' && table[:bodies].drop(1).all? { |value| value.to_s.empty? }
 
         table[:foot].between?(1, table[:rows]) && table[:index] >= table[:rows] - table[:foot]
       end
@@ -1628,10 +1633,13 @@ module Rouge
           from = stop < document_bytes.length ? stop : nil
           marks = line[/\A(?:[ \t]*>(?= |$))*/]
           body = line[marks.length..-1]
+          # A comment in a deeper quote ends the table, as in keep_above_comment.
+          line_depth = marks.count('>')
+          break if line_depth > depth
           next if body.match?(COMMENT_LINE)
 
           indent = column(body[/\A[ \t]*/]) + [depth, 1].min
-          break unless marks.count('>') == depth && indent > floor
+          break unless line_depth == depth && indent > floor
 
           if body.match?(/\A[ \t]*\|#{ROW_END}/o)
             rows += 1
